@@ -25,7 +25,7 @@ import {
 } from "@justcall/services";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { WebSocket } from "ws";
-import { wsUrl } from "../config";
+import { internalApiSecret, wsUrl } from "../config";
 import { CallPersistence } from "../call/persistence";
 import { CallSession, type CallTransport } from "../call/session";
 import type { AppContext } from "../context";
@@ -98,6 +98,18 @@ export function registerTwilioRoutes(app: FastifyInstance, ctx: AppContext) {
       return existing!;
     });
 
+    // Shutting down for a deploy: forward new calls to staff so running calls can finish. Without a
+    // transfer number the assistant still takes the call (until DRAIN_TIMEOUT_SECONDS).
+    if (ctx.draining && restaurant.transferPhone) {
+      await updateCall(db, call.id, {
+        status: "transferred",
+        outcome: "transferred_other",
+        transferReason: "technical",
+        transferTarget: restaurant.transferPhone,
+      });
+      return xml(`<Dial timeout="25">${esc(restaurant.transferPhone)}</Dial>`);
+    }
+
     // Bot switched off by the restaurant (busy/paused): forward straight to staff when possible.
     if (
       (restaurant.status === "paused" || !restaurant.acceptingOrders) &&
@@ -116,10 +128,12 @@ export function registerTwilioRoutes(app: FastifyInstance, ctx: AppContext) {
 
     const token = await signToken(
       { callId: call.id, sid: body.CallSid },
-      config.INTERNAL_API_SECRET || "dev-secret-change-me-please",
+      internalApiSecret(config),
       3600,
     );
     const streamUrl = wsUrl(publicBase, "/twilio/stream");
+    // Count the call for a graceful shutdown before its media stream connects.
+    ctx.registry.expect(call.id);
     return xml(
       `<Connect><Stream url="${esc(streamUrl)}"><Parameter name="callId" value="${esc(call.id)}"/><Parameter name="token" value="${esc(token)}"/></Stream></Connect>`,
     );
@@ -239,10 +253,11 @@ export function registerTwilioRoutes(app: FastifyInstance, ctx: AppContext) {
           const params = (msg.start?.customParameters ?? {}) as Record<string, string>;
           const payload = await verifyToken<{ callId: string; sid: string }>(
             params.token ?? "",
-            config.INTERNAL_API_SECRET || "dev-secret-change-me-please",
+            internalApiSecret(config),
           );
           if (!payload || payload.callId !== params.callId) {
             logger.warn("media stream with invalid token");
+            if (payload) ctx.registry.settle(payload.callId);
             socket.close();
             return;
           }
@@ -257,6 +272,7 @@ export function registerTwilioRoutes(app: FastifyInstance, ctx: AppContext) {
             }
           } catch (err) {
             logger.error({ err, callId }, "could not start call session");
+            if (callId) ctx.registry.settle(callId);
             if (callId)
               await updateCall(db, callId, {
                 status: "failed",
